@@ -125,4 +125,17 @@ subtest rekey_empty_range => sub {
 	$tree->_assert_structure;
 };
 
+subtest rekey_float_nonfinite_offset => sub {
+	my $inf= 9**9**9;
+	my $nan= $inf - $inf;
+	my $tree= Tree::RB::XS->new(compare_fn => 'float', kv => [ -$inf,1, 1,1, $inf,1 ]);
+	for my $ofs ($nan, $inf, -$inf) {
+		like( err { $tree->rekey(offset => $ofs) }, qr/finite/, "offset $ofs dies" );
+	}
+	is( [ $tree->keys ], [ -$inf, 1, $inf ], 'keys unchanged' );
+	$tree->rekey(offset => 1);
+	is( [ $tree->keys ], [ -$inf, 2, $inf ], 'finite offset on infinite keys' );
+	$tree->_assert_structure;
+};
+
 done_testing;

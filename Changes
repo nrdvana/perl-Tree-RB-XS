@@ -38,6 +38,12 @@ Version 0.22
     defines 'bool' as 'char': a node whose subtree count was a multiple of 256
     (such as the root of a 256-node tree) was treated as not being in the tree
     when deleted.
+  - NaN is no longer accepted as a key of a KEY_TYPE_FLOAT tree (it can't be
+    ordered, which broke lookups).  Using it as a key now dies, and rekey dies
+    if 'offset' is NaN or infinite.
+  - The 'recent' and 'hashiter' constructor attributes now reject "-", "+",
+    and numbers out of integer range, instead of treating them as 0 or
+    undefined behavior.
   - Fix delete($key) of a key not in the tree, which deleted the nodes on
     either side of where that key would be.
   - Fix tied scalars as keys, which were reported as undef until read once.

@@ -37,23 +37,34 @@ static bool shim_foldEQ(const char *s1, const char *s2, int len) {
 #define foldEQ shim_foldEQ
 #endif
 
+/* Portable to C89 and perl 5.8, which lack isnan/isfinite.
+ * (perl is never built with -ffast-math, which would break these) */
+#define NV_IS_NAN(x)    ((x) != (x))
+#define NV_IS_FINITE(x) ((x) - (x) == 0)
+
 static bool looks_like_integer(SV *sv) {
 	if (!sv) return false;
 	if (SvMAGICAL(sv))
 		mg_get(sv);
 	if (SvIOK(sv) || SvUOK(sv))
 		return true;
-	if (SvNOK(sv) && (SvNV(sv) == (NV)(IV)SvNV(sv)))
-		return true;
+	if (SvNOK(sv)) {
+		NV nv= SvNV(sv);
+		/* Casting NaN or an out-of-range value to IV is undefined behavior, so check
+		 * the range first.  (NaN fails every comparison)  -(NV)IV_MIN is 2**63 exactly. */
+		return nv >= (NV)IV_MIN && nv < -(NV)IV_MIN && nv == (NV)(IV)nv;
+	}
 	if (SvPOK(sv)) {
-		STRLEN len;
+		STRLEN len, i= 0;
 		const char *str= SvPV(sv, len);
-		if (len == 0 || !((str[0] >= '0' && str[0] <= '9') || str[0] == '-' || str[0] == '+'))
+		/* optional sign, then one or more digits */
+		if (len && (str[0] == '-' || str[0] == '+'))
+			i++;
+		if (i >= len)
 			return false;
-		while (--len > 0) {
-			if (str[len] < '0' || str[len] > '9')
+		for (; i < len; i++)
+			if (str[i] < '0' || str[i] > '9')
 				return false;
-		}
 		return true;
 	}
 	return false;
@@ -563,7 +574,12 @@ static void TreeRBXS_init_tmp_item(struct TreeRBXS_item *item, struct TreeRBXS *
 	case KEY_TYPE_ANY:
 	case KEY_TYPE_CLAIM: item->keyunion.svkey= key; break;
 	case KEY_TYPE_INT:   item->keyunion.ikey= SvIV(key); break;
-	case KEY_TYPE_FLOAT: item->keyunion.nkey= SvNV(key); break;
+	case KEY_TYPE_FLOAT:
+		item->keyunion.nkey= SvNV(key);
+		/* NaN is unordered (every comparison is false), which breaks the tree. */
+		if (NV_IS_NAN(item->keyunion.nkey))
+			croak("NaN can't be used as a key");
+		break;
 	// STR and BSTR assume that the 'key' SV has a longer lifespan than the use of the tmp item,
 	// and directly reference the PV pointer.  The insert and search algorithms should not be
 	// calling into Perl for their entire execution.
@@ -1566,7 +1582,7 @@ static int cmp_numsplit(
 				cmp= memcmp(amark, bmark, alen < blen? alen : blen);
 				if (cmp) return cmp;
 				if (alen < blen) return -1;
-				if (alen > blen) return -1;
+				if (alen > blen) return  1;
 			}
 		}
 		// If one of the strings ran out of characters, it is the lesser one.
@@ -2079,7 +2095,7 @@ IV init_tree_from_attr_list(
 
 	switch (tree->compare_fn_id) {
 	case CMP_SUB:
-		if (!compare_fn_sv || !SvRV(compare_fn_sv) || SvTYPE(SvRV(compare_fn_sv)) != SVt_PVCV)
+		if (!compare_fn_sv || !SvROK(compare_fn_sv) || SvTYPE(SvRV(compare_fn_sv)) != SVt_PVCV)
 			croak("Can't set compare_fn to CMP_SUB without supplying a coderef");
 		tree->compare_callback= compare_fn_sv;
 		SvREFCNT_inc(tree->compare_callback);
@@ -3117,6 +3133,10 @@ rekey(tree, ...)
 			}
 			else if (tree->key_type == KEY_TYPE_FLOAT) {
 				offset_nv= SvNV(offset_sv);
+				/* NaN would make every key NaN, and an infinite offset makes NaN from an
+				 * infinite key of the opposite sign. */
+				if (!NV_IS_FINITE(offset_nv))
+					croak("Option 'offset' must be a finite number");
 				if (offset_nv == 0.0)
 					goto done;
 				else

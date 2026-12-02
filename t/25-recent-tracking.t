@@ -249,4 +249,17 @@ subtest recent_iter_beyond_end => sub {
    is( $i->key, 1, 'reverse iter, two from end' );
 };
 
+subtest recent_attr_requires_integers => sub {
+   my @kv= map +($_ => $_), 1..3;
+   for my $bad ('-', '+', '', '1x', '1.5', 1.5, 1e300, -1e300, 9**9**9) {
+      ok( !eval { Tree::RB::XS->new(kv => \@kv, recent => [ $bad ]); 1 }, "recent => ['$bad'] dies" );
+      like( $@, qr/must be integers/, 'error message' );
+   }
+   for my $ok ('0', '+1', '-0', 2, 2.0) {
+      my $t= Tree::RB::XS->new(kv => \@kv, recent => [ $ok ]);
+      is( $t->recent_count, 1, "recent => ['$ok']" );
+   }
+   ok( !eval { Tree::RB::XS->new(kv => \@kv, hashiter => '-'); 1 }, "hashiter => '-' dies" );
+};
+
 done_testing;
