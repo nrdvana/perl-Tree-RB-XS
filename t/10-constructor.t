@@ -32,10 +32,13 @@ subtest single_arg_compare_fn => sub {
 };
 
 subtest single_arg_hashref => sub {
+	my @warnings;
+	local $SIG{__WARN__}= sub { push @warnings, @_ };
 	my $tree= Tree::RB::XS->new({ compare_fn => CMP_INT, kv => [1,1], allow_duplicates => 1 });
 	is( $tree->compare_fn, CMP_INT, 'compare_fn' );
 	is( $tree->allow_duplicates, 1, 'allow_duplicates' );
 	is( [ $tree->kv ], [1,1], 'kv' );
+	is( \@warnings, [], 'no warnings' );
 };
 
 subtest int_tree => sub {
@@ -161,6 +164,35 @@ subtest initial_keys => sub {
 	is( [ $tree->keys ], [1,2,3], 'no dup keys' );
 	$tree= Tree::RB::XS->new(keys => [1,2,1,3], allow_duplicates => 1);
 	is( [ $tree->keys ], [1,1,2,3], 'dup keys' );
+};
+
+subtest reinit_forbidden => sub {
+	my $tree= Tree::RB::XS->new;
+	$tree->put(a => 1);
+	ok( !eval { $tree->new(compare_fn => 'int'); 1 }, 'calling ->new on existing tree dies' );
+	like( $@, qr/already initialized/, 'error message' );
+	is( $tree->compare_fn, CMP_PERL, 'compare_fn unchanged' );
+	$tree->_assert_structure;
+};
+
+# A compare_fn callback runs during initial insertion of 'kv', and if it
+# reallocates the perl stack or modifies the input arrays, the constructor
+# must not be referencing freed memory.
+subtest callback_during_construction => sub {
+	ok( !eval {
+		Tree::RB::XS->new(
+			compare_fn => sub { my @x= (1) x 100000; $_[0] <=> $_[1] },
+			kv => [ map +($_,$_), 1..20 ],
+			bogus => 1
+		);
+		1
+	}, 'unknown attribute' );
+	like( $@, qr/Unknown attribute bogus/, 'error names the attribute' );
+
+	my @kv= map +("k$_","v$_"), 1..50;
+	my $tree= Tree::RB::XS->new(compare_fn => sub { @kv= (); $_[0] cmp $_[1] }, kv => \@kv);
+	is( $tree->size, 50, 'all kv inserted, though array was cleared' );
+	is( $tree->get('k7'), 'v7', 'value intact' );
 };
 
 done_testing;

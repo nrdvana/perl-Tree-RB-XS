@@ -105,6 +105,7 @@ static TreeRBXS_cmp_fn TreeRBXS_cmp_memcmp;
 static TreeRBXS_cmp_fn TreeRBXS_cmp_numsplit;
 static TreeRBXS_cmp_fn TreeRBXS_cmp_perl;
 static TreeRBXS_cmp_fn TreeRBXS_cmp_perl_cb;
+static int TreeRBXS_sv_cmp(struct TreeRBXS *tree, SV *a, SV *b);
 
 typedef SV* TreeRBXS_xform_fn(struct TreeRBXS *tree, SV *orig_key);
 static TreeRBXS_xform_fn TreeRBXS_xform_fc;
@@ -276,6 +277,7 @@ struct TreeRBXS {
 	    *prev_inserted_item;       // optimize adjacent inserts by tracking previous insert
 	int  prev_inserted_trend;      // number of consecutive adjacent inserts
 	bool prev_inserted_dup;        // whether previous insert was an allow_duplicate case
+	MAGIC *magic;                  // the MAGIC attaching this struct to 'owner'.  See TreeRBXS_lock.
 };
 
 static void TreeRBXS_init(struct TreeRBXS *tree, SV *owner);
@@ -285,6 +287,7 @@ struct TreeRBXS_iter * TreeRBXS_get_hashiter(struct TreeRBXS *tree);
 static struct TreeRBXS_item *TreeRBXS_find_item(struct TreeRBXS *tree, struct TreeRBXS_item *key, int mode);
 static bool TreeRBXS_is_member(struct TreeRBXS *tree, struct TreeRBXS_item *item);
 static void TreeRBXS_recent_insert_before(struct TreeRBXS *tree, struct TreeRBXS_item *item, struct dllist_node *node_after);
+static bool TreeRBXS_recent_link_before(struct TreeRBXS *tree, struct TreeRBXS_item *item, struct dllist_node *node_after);
 static void TreeRBXS_recent_prune(struct TreeRBXS *tree, struct TreeRBXS_item *item);
 static void TreeRBXS_truncate_recent(struct TreeRBXS *tree, IV lim, SV **nodes_out);
 static void TreeRBXS_destroy(struct TreeRBXS *tree);
@@ -387,8 +390,45 @@ static int TreeRBXS_magic_dup(pTHX_ MAGIC *mg, CLONE_PARAMS *param);
 
 // magic table for Tree::RB::XS
 static MGVTBL TreeRBXS_magic_vt= {
-	0, 0, 0, 0, TreeRBXS_magic_free, 0, TreeRBXS_magic_dup MAGIC_LOCAL_NULL 
+	0, 0, 0, 0, TreeRBXS_magic_free, 0, TreeRBXS_magic_dup MAGIC_LOCAL_NULL
 };
+
+/* Identical to TreeRBXS_magic_vt, but a different address.  While the tree is running
+ * perl code in the middle of an operation (compare_fn, overloaded stringification),
+ * the tree's MAGIC uses this vtable, so the lookup for TreeRBXS_magic_vt fails and
+ * every method called on the tree object dies in the typemap.  This prevents perl
+ * code from modifying (or freeing) the tree while C code is walking it, without
+ * needing any check on the normal path.
+ */
+static MGVTBL TreeRBXS_magic_locked_vt= {
+	0, 0, 0, 0, TreeRBXS_magic_free, 0, TreeRBXS_magic_dup MAGIC_LOCAL_NULL
+};
+#define TREERBXS_IS_LOCKED(tree) ((tree)->magic && (tree)->magic->mg_virtual != &TreeRBXS_magic_vt)
+#define TREERBXS_LOCKED_MSG "Can't use a Tree::RB::XS while it is running a callback (compare_fn or overloaded key) on itself"
+
+static void TreeRBXS_unlock(pTHX_ void *tree_p) {
+	struct TreeRBXS *tree= (struct TreeRBXS*) tree_p;
+	SV *owner= tree->owner;
+	tree->magic->mg_virtual= &TreeRBXS_magic_vt;
+	/* Release the reference taken by TreeRBXS_lock.  If the perl code released
+	 * every other reference, the C code that ran the callback is still using the
+	 * tree, so defer freeing it until after that operation. */
+	if (SvREFCNT(owner) > 1)
+		SvREFCNT_dec(owner);
+	else
+		sv_2mortal(owner);
+}
+
+/* Lock the tree for the duration of the current ENTER/LEAVE scope, including
+ * if perl code dies.  This also holds a reference so perl code can't free the tree.
+ */
+static void TreeRBXS_lock(struct TreeRBXS *tree) {
+	if (tree->magic && !TREERBXS_IS_LOCKED(tree)) {
+		SvREFCNT_inc_simple_void_NN(tree->owner);
+		tree->magic->mg_virtual= &TreeRBXS_magic_locked_vt;
+		SAVEDESTRUCTOR_X(TreeRBXS_unlock, tree);
+	}
+}
 
 // magic table for Tree::RB::XS::Node
 static MGVTBL TreeRBXS_item_magic_vt= {
@@ -484,11 +524,29 @@ struct TreeRBXS_iter * TreeRBXS_get_hashiter(struct TreeRBXS *tree) {
  * The temporary item does not require any destructor/cleanup.
  * (and, the destructor *must not* be called on the stack item)
  */
+/* Validate a key argument (must not be undef).  If it has get-magic (like a tied
+ * scalar) replace it with a plain mortal copy, so the magic runs exactly once and
+ * TreeRBXS_init_tmp_item doesn't run it again.
+ */
+static bool TreeRBXS_key_ok(SV **key_p) {
+	if (SvGMAGICAL(*key_p))
+		*key_p= sv_mortalcopy(*key_p);
+	/* perl < 5.36 can define bool as 'char', which would truncate the SvOK flag bits */
+	return SvOK(*key_p)? true : false;
+}
+
 static void TreeRBXS_init_tmp_item(struct TreeRBXS_item *item, struct TreeRBXS *tree, SV *key, SV *value) {
 	STRLEN len= 0;
 
 	// all fields should start NULL just to be safe
 	memset(item, 0, sizeof(*item));
+	// Get-magic (like a tied scalar) runs perl code each time the value is read,
+	// and the key gets read by every comparison, and the key and value get copied
+	// after the search.  Read them once now, before the tree operation begins.
+	if (SvGMAGICAL(key))
+		key= sv_mortalcopy(key);
+	if (value && SvGMAGICAL(value))
+		value= sv_mortalcopy(value);
 	// copy key type from tree
 	item->key_type= tree->key_type;
 	// If there's a transform function, apply that first
@@ -612,7 +670,7 @@ void TreeRBXS_item_set_key(struct TreeRBXS_item **item_p, struct TreeRBXS_item *
 		switch (item->key_type) {
 		case KEY_TYPE_ANY:
 		case KEY_TYPE_CLAIM:
-			SvREFCNT_dec(item->keyunion.svkey);
+			sv_2mortal(item->keyunion.svkey);
 			if (item->key_type == KEY_TYPE_CLAIM)
 				item->keyunion.svkey= SvREFCNT_inc(new_value->keyunion.svkey);
 			else
@@ -641,7 +699,7 @@ void TreeRBXS_item_set_key(struct TreeRBXS_item **item_p, struct TreeRBXS_item *
 		   regardless of whether the keys compared equal above. */
 		ASSUME(new_value->orig_key_stored);
 		SV *orig= GET_TreeRBXS_item_ORIG_KEY(item);
-		SvREFCNT_dec(orig);
+		sv_2mortal(orig);
 		/* make a copy of the incoming SV */
 		orig= newSVsv(GET_TreeRBXS_stack_item_ORIG_KEY(new_value));
 		SvREADONLY_on(orig);
@@ -726,7 +784,12 @@ static struct TreeRBXS_item * TreeRBXS_new_item_from_tmp_item(struct TreeRBXS_it
  */
 static struct TreeRBXS* TreeRBXS_item_get_tree(struct TreeRBXS_item *item) {
 	rbtree_node_t *node= rbtree_node_rootsentinel(&item->rbnode);
-	return node? GET_TreeRBXS_FROM_root_sentinel(node) : NULL;
+	struct TreeRBXS *tree= node? GET_TreeRBXS_FROM_root_sentinel(node) : NULL;
+	/* Node methods reach the tree through here, instead of through the typemap
+	 * for the tree object, so they need the same check for a locked tree. */
+	if (tree && TREERBXS_IS_LOCKED(tree))
+		croak(TREERBXS_LOCKED_MSG);
+	return tree;
 }
 
 static bool TreeRBXS_is_member(struct TreeRBXS *tree, struct TreeRBXS_item *item) {
@@ -806,18 +869,24 @@ TreeRBXS_item_realloc_extra(struct TreeRBXS_item *orig_item, size_t new_extra) {
 	return item;
 }
 
+/* Free an item, and release its SVs.
+ * Freeing an SV can run perl code (DESTROY) which could modify the tree, and the
+ * caller might be in the middle of a loop over tree nodes, so the SVs are released
+ * with sv_2mortal, deferring DESTROY until after the current tree operation.
+ * The same applies to every other SV released during a tree operation.
+ */
 static void TreeRBXS_item_free(struct TreeRBXS_item *item) {
 	//warn("TreeRBXS_item_free");
 	switch (item->key_type) {
 	case KEY_TYPE_ANY:
-	case KEY_TYPE_CLAIM: SvREFCNT_dec(item->keyunion.svkey); break;
+	case KEY_TYPE_CLAIM: sv_2mortal(item->keyunion.svkey); break;
 	}
 	if (item->orig_key_stored) {
 		SV *tmp= GET_TreeRBXS_item_ORIG_KEY(item);
-		SvREFCNT_dec(tmp);
+		sv_2mortal(tmp);
 	}
 	if (item->value)
-		SvREFCNT_dec(item->value);
+		sv_2mortal(item->value);
 	Safefree(item);
 }
 
@@ -909,11 +978,15 @@ static void TreeRBXS_iter_advance(struct TreeRBXS_iter *iter, IV ofs) {
 	// Special logic for when iterating insertion order
 	if (iter->recent) {
 		end= &iter->tree->recent;
-		// Stepping backward from end of iteration?
-		if (ofs < 0 && !item) {
-			cur= iter->reverse? iter->tree->recent.prev : iter->tree->recent.next;
+		if (!item) {
+			// Stepping forward (or zero) from the end of iteration stays at the end
+			if (ofs >= 0)
+				return;
+			// Stepping backward from the end of iteration lands on the final item
+			// in this iterator's direction of travel.
+			cur= iter->reverse? iter->tree->recent.next : iter->tree->recent.prev;
 			++ofs;
-		} else 
+		} else
 			cur= &item->recent;
 		// after here, ofs is the direction of travel
 		if (iter->reverse)
@@ -1079,7 +1152,7 @@ static void TreeRBXS_item_detach_tree(struct TreeRBXS_item* item, struct TreeRBX
 	if (!item->owner)
 		TreeRBXS_item_free(item);
 	else if (in_tree)
-		SvREFCNT_dec(item->owner);
+		sv_2mortal(item->owner);
 }
 
 /* Callback when clearing the entire tree.
@@ -1102,7 +1175,7 @@ static void TreeRBXS_item_clear(struct TreeRBXS_item* item, struct TreeRBXS *tre
 	if (!item->owner)
 		TreeRBXS_item_free(item);
 	else
-		SvREFCNT_dec(item->owner);
+		sv_2mortal(item->owner);
 }
 
 static void TreeRBXS_iter_free(struct TreeRBXS_iter *iter) {
@@ -1301,8 +1374,8 @@ TreeRBXS_insert_item(struct TreeRBXS *tree, struct TreeRBXS_item *stack_item, bo
 			if (item->orig_key_stored) {
 				SV *orig_key= GET_TreeRBXS_item_ORIG_KEY(item);
 				SV *new_key= GET_TreeRBXS_stack_item_ORIG_KEY(stack_item);
-				if (sv_cmp(orig_key, new_key)) {
-					SvREFCNT_dec(orig_key);
+				if (TreeRBXS_sv_cmp(tree, orig_key, new_key)) {
+					sv_2mortal(orig_key);
 					orig_key= newSVsv(new_key);
 					SvREADONLY_on(orig_key);
 					SET_TreeRBXS_item_ORIG_KEY(item, orig_key);
@@ -1353,7 +1426,23 @@ TreeRBXS_insert_item(struct TreeRBXS *tree, struct TreeRBXS_item *stack_item, bo
 /* Mark the current tree item as the most recent, regardless of whether it was previously tracked.
  */
 static void TreeRBXS_recent_insert_before(struct TreeRBXS *tree, struct TreeRBXS_item *item, struct dllist_node *node_after) {
+	if (TreeRBXS_recent_link_before(tree, item, node_after)
+		&& tree->recent_limit >= 0 && tree->recent_count > tree->recent_limit)
+		TreeRBXS_truncate_recent(tree, tree->recent_limit, NULL);
+}
+
+/* Same as above, but don't enforce recent_limit.  The caller must call
+ * TreeRBXS_truncate_recent afterward.  Returns true if the list changed.
+ * With a recent_limit of zero, nodes never get added to the list, because
+ * they would immediately be removed from the tree, which callers don't expect.
+ */
+static bool TreeRBXS_recent_link_before(struct TreeRBXS *tree, struct TreeRBXS_item *item, struct dllist_node *node_after) {
 	struct dllist_node *node_before;
+	if (tree->recent_limit == 0)
+		return false;
+	// Inserting a node relative to itself means it is already in the requested position.
+	if (node_after == &item->recent)
+		return false;
 	// Not already before this node?
 	if (item->recent.next != node_after) {
 		if (item->recent.next) {
@@ -1368,10 +1457,9 @@ static void TreeRBXS_recent_insert_before(struct TreeRBXS *tree, struct TreeRBXS
 		node_before->next= &item->recent;
 		item->recent.prev= node_before;
 		item->recent.next= node_after;
-		// prune oldest node if exceeded limit
-		if (tree->recent_limit >= 0 && tree->recent_count > tree->recent_limit)
-			TreeRBXS_truncate_recent(tree, tree->recent_limit, NULL);
+		return true;
 	}
+	return false;
 }
 
 /* Stop recent-tracking for the tree item.
@@ -1423,8 +1511,8 @@ static void TreeRBXS_truncate_recent(struct TreeRBXS *tree, IV lim, SV **nodes_o
 // Compare integers which were both already decoded from the original SVs
 static int TreeRBXS_cmp_int(struct TreeRBXS *tree, struct TreeRBXS_item *a, struct TreeRBXS_item *b) {
 	//warn("  int compare %p (%d) <=> %p (%d)", a, (int)a->keyunion.ikey, b, (int)b->keyunion.ikey);
-	IV diff= a->keyunion.ikey - b->keyunion.ikey;
-	return diff < 0? -1 : diff > 0? 1 : 0; /* shrink from IV to int might lose upper bits */
+	/* subtraction could overflow, so compare directly */
+	return a->keyunion.ikey < b->keyunion.ikey? -1 : a->keyunion.ikey > b->keyunion.ikey? 1 : 0;
 }
 
 // Compare floats which were both already decoded from the original SVs
@@ -1451,13 +1539,13 @@ static int cmp_numsplit(
 
 	while (apos < alim && bpos < blim) {
 		// Step forward as long as both strings are identical
-		while (apos < alim && bpos < blim && *apos == *bpos && !isdigit(*apos))
+		while (apos < alim && bpos < blim && *apos == *bpos && !isdigit((unsigned char)*apos))
 			apos++, bpos++;
 		// find the next start of digits along the strings
 		amark= apos;
-		while (apos < alim && !isdigit(*apos)) apos++;
+		while (apos < alim && !isdigit((unsigned char)*apos)) apos++;
 		bmark= bpos;
-		while (bpos < blim && !isdigit(*bpos)) bpos++;
+		while (bpos < blim && !isdigit((unsigned char)*bpos)) bpos++;
 		alen= apos - amark;
 		blen= bpos - bmark;
 		// compare the non-digit portions found in each string
@@ -1490,18 +1578,18 @@ static int cmp_numsplit(
 		amark= apos;
 		bmark= bpos;
 		// find the first differing digit
-		while (apos < alim && bpos < blim && *apos == *bpos && isdigit(*apos))
+		while (apos < alim && bpos < blim && *apos == *bpos && isdigit((unsigned char)*apos))
 			apos++, bpos++;
 		// If there are more digits to consider beyond the first mismatch (or EOF) then need to
 		// find the end of the digits and see which number was longer.
-		if ((apos < alim && isdigit(*apos)) || (bpos < blim && isdigit(*bpos))) {
+		if ((apos < alim && isdigit((unsigned char)*apos)) || (bpos < blim && isdigit((unsigned char)*bpos))) {
 			if (apos == alim) return -1;
 			if (bpos == blim) return 1;
 			// If the strings happen to be the same length, this will be the deciding character
 			cmp= *apos - *bpos;
 			// find the end of digits
-			while (apos < alim && isdigit(*apos)) apos++;
-			while (bpos < blim && isdigit(*bpos)) bpos++;
+			while (apos < alim && isdigit((unsigned char)*apos)) apos++;
+			while (bpos < blim && isdigit((unsigned char)*bpos)) bpos++;
 			// Whichever number is longer is greater
 			alen= apos - amark;
 			blen= bpos - bmark;
@@ -1518,48 +1606,76 @@ static int cmp_numsplit(
 	return 0;
 }
 
+/* numsplit comparison of two SVs */
+static int cmp_numsplit_sv(SV *a, SV *b) {
+	const char *apos, *bpos;
+	STRLEN alen, blen;
+	bool a_utf8, b_utf8;
+	/* Stringify first, because stringifying an overloaded object updates its SvUTF8 flag */
+	apos= SvPV(a, alen);
+	bpos= SvPV(b, blen);
+	a_utf8= SvUTF8(a)? true : false;
+	b_utf8= SvUTF8(b)? true : false;
+#if PERL_VERSION_LT(5,14,0)
+	// before 5.14, need to force both to utf8 if either are utf8
+	if (a_utf8 != b_utf8) {
+		if (!a_utf8) apos= (const char*) bytes_to_utf8((U8*) apos, &alen), SAVEFREEPV(apos);
+		if (!b_utf8) bpos= (const char*) bytes_to_utf8((U8*) bpos, &blen), SAVEFREEPV(bpos);
+		a_utf8= b_utf8= true;
+	}
+#endif
+	return cmp_numsplit(apos, apos+alen, a_utf8, bpos, bpos+blen, b_utf8);
+}
+
 static int TreeRBXS_cmp_numsplit(struct TreeRBXS *tree, struct TreeRBXS_item *a, struct TreeRBXS_item *b) {
-	const char *apos, *alim;
-	const char *bpos, *blim;
-	size_t alen, blen;
-	bool a_utf8= false, b_utf8= false;
+	SV *ka, *kb;
+	int ret;
 
 	switch (tree->key_type) {
 	case KEY_TYPE_USTR:
-		a_utf8= b_utf8= true;
 	case KEY_TYPE_BSTR:
-		apos= a->keyunion.ckey; alim= apos + a->ckeylen;
-		bpos= b->keyunion.ckey; blim= bpos + b->ckeylen;
-		break;
+		return cmp_numsplit(
+			a->keyunion.ckey, a->keyunion.ckey + a->ckeylen, tree->key_type == KEY_TYPE_USTR,
+			b->keyunion.ckey, b->keyunion.ckey + b->ckeylen, tree->key_type == KEY_TYPE_USTR);
 	case KEY_TYPE_ANY:
 	case KEY_TYPE_CLAIM:
+		ka= a->keyunion.svkey;
+		kb= b->keyunion.svkey;
+		/* Stringifying an overloaded object runs perl code, so lock the tree.
+		 * Keys never have get-magic; see TreeRBXS_init_tmp_item. */
+		if (!SvAMAGIC(ka) && !SvAMAGIC(kb)
 #if PERL_VERSION_LT(5,14,0)
-		// before 5.14, need to force both to utf8 if either are utf8
-		if (SvUTF8(a->keyunion.svkey) || SvUTF8(b->keyunion.svkey)) {
-			apos= SvPVutf8(a->keyunion.svkey, alen);
-			bpos= SvPVutf8(b->keyunion.svkey, blen);
-			a_utf8= b_utf8= true;
-		} else
-#else
-		// After 5.14, can compare utf8 with bytes without converting the buffer
-		a_utf8= SvUTF8(a->keyunion.svkey);
-		b_utf8= SvUTF8(b->keyunion.svkey);
-#endif		
-		{
-			apos= SvPV(a->keyunion.svkey, alen);
-			bpos= SvPV(b->keyunion.svkey, blen);
-		}
-		alim= apos + alen;
-		blim= bpos + blen;
-		break;
+			&& SvUTF8(ka) == SvUTF8(kb) /* else needs ENTER/LEAVE for SAVEFREEPV */
+#endif
+		)
+			return cmp_numsplit_sv(ka, kb);
+		ENTER;
+		TreeRBXS_lock(tree);
+		ret= cmp_numsplit_sv(ka, kb);
+		LEAVE;
+		return ret;
 	default: croak("BUG");
 	}
-	return cmp_numsplit(apos, alim, a_utf8, bpos, blim, b_utf8);
 }
 
 // Compare SV items using Perl's 'cmp' operator
 static int TreeRBXS_cmp_perl(struct TreeRBXS *tree, struct TreeRBXS_item *a, struct TreeRBXS_item *b) {
-	return sv_cmp(a->keyunion.svkey, b->keyunion.svkey);
+	return TreeRBXS_sv_cmp(tree, a->keyunion.svkey, b->keyunion.svkey);
+}
+
+/* sv_cmp, but if either SV has overloading (which runs perl code to stringify)
+ * lock the tree while that perl code runs.  Keys never have get-magic, because
+ * TreeRBXS_init_tmp_item makes a plain copy of magical keys.
+ */
+static int TreeRBXS_sv_cmp(struct TreeRBXS *tree, SV *a, SV *b) {
+	int ret;
+	if (!SvAMAGIC(a) && !SvAMAGIC(b))
+		return sv_cmp(a, b);
+	ENTER;
+	TreeRBXS_lock(tree);
+	ret= sv_cmp(a, b);
+	LEAVE;
+	return ret;
 }
 
 // Compare SV items using a user-supplied perl callback
@@ -1567,6 +1683,7 @@ static int TreeRBXS_cmp_perl_cb(struct TreeRBXS *tree, struct TreeRBXS_item *a, 
 	IV ret;
     dSP;
     ENTER;
+	TreeRBXS_lock(tree);
 	// There are a max of $tree_depth comparisons to do during an insert or search,
 	// so should be safe to not free temporaries for a little bit.
     PUSHMARK(SP);
@@ -1667,8 +1784,13 @@ static struct TreeRBXS* TreeRBXS_get_magic_tree(SV *obj, int flags) {
 		return NULL;
 	}
 	sv= SvRV(obj);
-	if (SvMAGICAL(sv) && (magic= mg_findext(sv, PERL_MAGIC_ext, &TreeRBXS_magic_vt)))
-		return (struct TreeRBXS*) magic->mg_ptr;
+	if (SvMAGICAL(sv)) {
+		if ((magic= mg_findext(sv, PERL_MAGIC_ext, &TreeRBXS_magic_vt)))
+			return (struct TreeRBXS*) magic->mg_ptr;
+		/* Not found.  Is it because the tree is locked? (see TreeRBXS_lock) */
+		if (mg_findext(sv, PERL_MAGIC_ext, &TreeRBXS_magic_locked_vt))
+			croak(TREERBXS_LOCKED_MSG);
+	}
 
     if (flags & AUTOCREATE) {
         Newxz(tree, 1, struct TreeRBXS);
@@ -1677,6 +1799,7 @@ static struct TreeRBXS* TreeRBXS_get_magic_tree(SV *obj, int flags) {
 #ifdef USE_ITHREADS
         magic->mg_flags |= MGf_DUP;
 #endif
+		tree->magic= magic;
         return tree;
     }
     else if (flags & OR_DIE)
@@ -1824,13 +1947,16 @@ static SV * new_enum_dualvar(pTHX_ IV ival, SV *name) {
 	return name;
 }
 
-/* Return an SV array of an AV.
+/* Return a temporary copy of the SV array of an AV.
  * Returns NULL if it wasn't an AV or arrayref.
+ * The returned buffer and the elements are held by the mortal/savestack, so
+ * that they remain valid even if a callback (like compare_fn) modifies the array.
+ * Missing elements are returned as NULL.
  */
 static SV** unwrap_array(SV *array, IV *len) {
 	AV *av;
-	SV **vec;
-	IV n;
+	SV **vec, **el;
+	IV n, i;
 	if (array && SvTYPE(array) == SVt_PVAV)
 		av= (AV*) array;
 	else if (array && SvROK(array) && SvTYPE(SvRV(array)) == SVt_PVAV)
@@ -1838,21 +1964,11 @@ static SV** unwrap_array(SV *array, IV *len) {
 	else
 		return NULL;
 	n= av_len(av) + 1;
-	vec= AvARRAY(av);
-	/* tied arrays and non-allocated empty arrays return NULL */
-	if (!vec) {
-		if (n == 0) /* don't return a NULL for an empty array, but doesn't need to be a real pointer */
-			vec= (SV**) 8;
-		else {
-			/* in case of a tied array, extract the elements into a temporary buffer */
-			IV i;
-			Newx(vec, n, SV*);
-			SAVEFREEPV(vec);
-			for (i= 0; i < n; i++) {
-				SV **el= av_fetch(av, i, 0);
-				vec[i]= el? *el : NULL;
-			}
-		}
+	Newx(vec, n > 0? n : 1, SV*);
+	SAVEFREEPV(vec);
+	for (i= 0; i < n; i++) {
+		el= av_fetch(av, i, 0);
+		vec[i]= el && *el? sv_2mortal(SvREFCNT_inc_simple_NN(*el)) : NULL;
 	}
 	if (len) *len= n;
 	return vec;
@@ -1890,12 +2006,14 @@ IV init_tree_from_attr_list(
 	for (i= out_i= 0; i < attr_list_len; i += 2) {
 		SV *key= attr_list[i], *val;
 		STRLEN len;
-		const char *attrname= SvPV(key, len);
+		const char *attrname;
+		if (!key) croak("Attribute name is missing");
+		attrname= SvPV(key, len);
 		/* every attribute needs a value */
 		if (i + 1 == attr_list_len)
 			croak("No value provided for %s", attrname);
 		val= attr_list[i+1];
-		if (!SvOK(val))
+		if (!val || !SvOK(val))
 			val= NULL; /* prefer NULLs for unset attributes */
 		switch (len) {
 		case  2: if (strcmp("kv", attrname) == 0) { kv_sv= val; break; }
@@ -2040,7 +2158,7 @@ IV init_tree_from_attr_list(
 		if (recent_sv)
 			tree->track_recent= false;
 		for (key_lim= key_vec + num_kv * key_step; key_vec < key_lim; key_vec += key_step, val_vec += val_step) {
-			TreeRBXS_init_tmp_item(&stack_item, tree, (*key_vec? *key_vec : &PL_sv_undef), (val_vec? *val_vec : &PL_sv_undef));
+			TreeRBXS_init_tmp_item(&stack_item, tree, (*key_vec? *key_vec : &PL_sv_undef), (val_vec && *val_vec? *val_vec : &PL_sv_undef));
 			TreeRBXS_insert_item(tree, &stack_item, !tree->allow_duplicates, NULL);
 		}
 		/* restore tracking setting */
@@ -2131,8 +2249,8 @@ new(obj_or_pkg, ...)
 			if (!SvROK(first) || SvTYPE(SvRV(first)) == SVt_PVCV) {
 				Newx(attr_list, 2, SV*);
 				SAVEFREEPV(attr_list);
-				attr_list[0]= newSVpvs("compare_fn");
-				attr_list[1]= first;
+				attr_list[0]= sv_2mortal(newSVpvs("compare_fn"));
+				attr_list[1]= sv_2mortal(SvREFCNT_inc_simple_NN(first));
 				attr_len= 2;
 			}
 			else if (SvTYPE(SvRV(first)) == SVt_PVHV) {
@@ -2144,32 +2262,40 @@ new(obj_or_pkg, ...)
 				SAVEFREEPV(attr_list);
 				i= 0;
 				while ((ent= hv_iternext(attrhv)) && i < attr_len) {
-					attr_list[i++]= hv_iterkeysv(ent);
-					attr_list[i++]= hv_iterval(attrhv, ent);
+					/* hold references, in case a callback modifies the hash.
+					 * (ppport's SvREFCNT_inc_simple_NN evaluates its argument twice,
+					 * so it must not be given a function call) */
+					SV *k= hv_iterkeysv(ent), *v= hv_iterval(attrhv, ent);
+					attr_list[i++]= sv_2mortal(SvREFCNT_inc_simple_NN(k));
+					attr_list[i++]= sv_2mortal(SvREFCNT_inc_simple_NN(v));
 				}
+				attr_len= i;
 			}
 			else croak("Expected compare_fn constant, coderef, hashref, or key/value pairs");
 		} else {
-			attr_list= PL_stack_base+ax+1;
+			/* Copy the arguments, because the perl stack can be reallocated if
+			 * a compare_fn callback runs during initial insertion of 'kv'. */
 			attr_len= items - 1;
+			Newx(attr_list, attr_len > 0? attr_len : 1, SV*);
+			SAVEFREEPV(attr_list);
+			for (i= 0; i < attr_len; i++)
+				attr_list[i]= sv_2mortal(SvREFCNT_inc_simple_NN(ST(i+1)));
 		}
 
 		/* Upgrade this object to have TreeRBXS struct attached magically */
-		tree= TreeRBXS_get_magic_tree(objref, AUTOCREATE|OR_DIE);
-		if (tree->owner != (SV*) obj_hv)
+		if (TreeRBXS_get_magic_tree(objref, 0))
 			croak("Tree was already initialized");
+		tree= TreeRBXS_get_magic_tree(objref, AUTOCREATE|OR_DIE);
 
 		n_unknown= init_tree_from_attr_list(tree, attr_list, attr_len);
 		if (n_unknown) {
 			/* if called by the public constructor, throw an error */
 			if (ix == 0)
 				croak("Unknown attribute %s", SvPV_nolen(attr_list[0]));
-			/* else return them to caller.  They might already be in the stack. */
-			if (attr_list != PL_stack_base+ax+1) {
-				EXTEND(SP, n_unknown);
-				for (i= 0; i < n_unknown; i++)
-					ST(i+1)= attr_list[i];
-			}
+			/* else return them to caller. (ST(0) is the object) */
+			EXTEND(SP, n_unknown+1);
+			for (i= 0; i < n_unknown; i++)
+				ST(i+1)= attr_list[i];
 		}
 		i= ix == 0? 1 : n_unknown;
 		XSRETURN(i);
@@ -2359,9 +2485,9 @@ STORABLE_thaw(objref, cloning, serialized, attrs)
 	PPCODE:
 		if (!SvROK(objref) || SvTYPE(SvRV(objref)) != SVt_PVHV)
 			croak("Expected blessed hashref as first argument");
-		tree= TreeRBXS_get_magic_tree(objref, AUTOCREATE|OR_DIE);
-		if (tree->owner != SvRV(objref))
+		if (TreeRBXS_get_magic_tree(objref, 0))
 			croak("Tree was already initialized");
+		tree= TreeRBXS_get_magic_tree(objref, AUTOCREATE|OR_DIE);
 		
 		/* unpack serialized fields */
 		sb= (const unsigned char*) SvPV(serialized, sb_len);
@@ -2576,7 +2702,7 @@ insert(tree, key, val=&PL_sv_undef)
 		SV *oldval= NULL;
 	PPCODE:
 		//TreeRBXS_assert_structure(tree);
-		if (!SvOK(key))
+		if (!TreeRBXS_key_ok(&key))
 			croak("Can't use undef as a key");
 		TreeRBXS_init_tmp_item(&stack_item, tree, key, val);
 		inserted= TreeRBXS_insert_item(tree, &stack_item, (ix & 1), &oldval);
@@ -2627,7 +2753,7 @@ insert_multi(tree, ...)
 					i++;
 				}
 			}
-			if (!SvOK(key))
+			if (!TreeRBXS_key_ok(&key))
 				croak("Can't use undef as a key");
 			TreeRBXS_init_tmp_item(&stack_item, tree, key, val);
 			oldval= NULL;
@@ -2707,7 +2833,7 @@ get(tree, key, mode_sv= NULL)
 		struct TreeRBXS_item stack_item, *item;
 		int mode= 0, n= 0;
 	PPCODE:
-		if (!SvOK(key))
+		if (!TreeRBXS_key_ok(&key))
 			croak("Can't use undef as a key");
 		// Extract the comparison enum from ix, or read it from mode_sv
 		if (ix >> 4) {
@@ -2769,7 +2895,7 @@ get_all(tree, key)
 		rbtree_node_t *first;
 		size_t count, i;
 	PPCODE:
-		if (!SvOK(key))
+		if (!TreeRBXS_key_ok(&key))
 			croak("Can't use undef as a key");
 		TreeRBXS_init_tmp_item(&stack_item, tree, key, &PL_sv_undef);
 		if (rbtree_find_all(
@@ -2782,11 +2908,19 @@ get_all(tree, key)
 			EXTEND(SP, count);
 			for (i= 0; i < count; i++) {
 				item= GET_TreeRBXS_item_FROM_rbnode(first);
-				ST(i)= item->value;
-				if (tree->lookup_updates_recent)
-					TreeRBXS_recent_insert_before(tree, item, &tree->recent);
+				if (tree->lookup_updates_recent) {
+					/* recent_limit could remove these nodes from the tree, so hold a
+					 * reference to the values, and don't apply the limit until all
+					 * matching nodes have been visited. */
+					ST(i)= sv_2mortal(SvREFCNT_inc_simple_NN(item->value));
+					TreeRBXS_recent_link_before(tree, item, &tree->recent);
+				}
+				else
+					ST(i)= item->value;
 				first= rbtree_node_next(first);
 			}
+			if (tree->lookup_updates_recent)
+				TreeRBXS_truncate_recent(tree, tree->recent_limit, NULL);
 		} else
 			count= 0;
 		XSRETURN(count);
@@ -2801,12 +2935,15 @@ delete(tree, key1, key2= NULL)
 		rbtree_node_t *first, *last, *node;
 		size_t count, i;
 	CODE:
-		if (!SvOK(key1))
+		if (!TreeRBXS_key_ok(&key1))
 			croak("Can't use undef as a key");
 		RETVAL= 0;
+		first= last= NULL;
 		if ((item= TreeRBXS_get_magic_item(key1, 0))) {
 			if (!TreeRBXS_is_member(tree, item))
 				croak("Node does not belong to this tree");
+			first= &item->rbnode;
+			last= key2? NULL : first;
 		}
 		else {
 			TreeRBXS_init_tmp_item(&stack_item, tree, key1, &PL_sv_undef);
@@ -2827,6 +2964,8 @@ delete(tree, key1, key2= NULL)
 					first= last;
 					last= NULL;
 				}
+				else
+					first= last= NULL; /* nothing to delete */
 			}
 		}
 		// If a range is given, and the first part of the range found a node,
@@ -2835,6 +2974,7 @@ delete(tree, key1, key2= NULL)
 			if ((item= TreeRBXS_get_magic_item(key2, 0))) {
 				if (!TreeRBXS_is_member(tree, item))
 					croak("Node does not belong to this tree");
+				last= &item->rbnode;
 			}
 			else {
 				TreeRBXS_init_tmp_item(&stack_item, tree, key2, &PL_sv_undef);
@@ -2933,6 +3073,17 @@ rekey(tree, ...)
 				}
 			}
 		}
+		/* If min or max were given but no node lies within the range, there is nothing to do.
+		 * (a NULL min_item or max_item would otherwise mean "unbounded") */
+		if ((min_sv && !min_item) || (max_sv && !max_item))
+			goto done;
+		if (min_item && !TreeRBXS_is_member(tree, min_item))
+			croak("Node for 'min' does not belong to this tree");
+		if (max_item && !TreeRBXS_is_member(tree, max_item))
+			croak("Node for 'max' does not belong to this tree");
+		if (min_item && max_item && min_item != max_item
+			&& rbtree_node_index(&min_item->rbnode) > rbtree_node_index(&max_item->rbnode))
+			goto done;
 		if (offset_sv) {
 			int intmode= 0, positive= 0;
 			IV offset_iv;
@@ -3042,8 +3193,10 @@ rekey(tree, ...)
 								if (item != edge_item)
 									TreeRBXS_item_detach_tree(item, tree);
 							} while (node);
-							/* boundary item may have just been deleted */
-							boundary_item= GET_TreeRBXS_item_FROM_rbnode(node_seek[positive](next));
+							/* boundary item may have just been deleted.  If there is no 'next',
+							 * the loop ends below and boundary_item isn't needed. */
+							if (next)
+								boundary_item= GET_TreeRBXS_item_FROM_rbnode(node_seek[positive](next));
 						}
 					}
 					else if (search[0])
@@ -3332,7 +3485,7 @@ DELETE(tree, key)
 		struct TreeRBXS_item stack_item, *item;
 		rbtree_node_t *first, *last;
 	PPCODE:
-		if (!SvOK(key))
+		if (!TreeRBXS_key_ok(&key))
 			croak("Can't use undef as a key");
 		TreeRBXS_init_tmp_item(&stack_item, tree, key, &PL_sv_undef);
 		if (rbtree_find_all(
@@ -3357,28 +3510,8 @@ IV
 cmp_numsplit(key_a, key_b)
 	SV *key_a
 	SV *key_b
-	INIT:
-		const char *apos, *bpos;
-		STRLEN alen, blen;
-		bool a_utf8= false, b_utf8= false;
 	CODE:
-#if PERL_VERSION_LT(5,14,0)
-		// before 5.14, need to force both to utf8 if either are utf8
-		if (SvUTF8(key_a) || SvUTF8(key_b)) {
-			apos= SvPVutf8(key_a, alen);
-			bpos= SvPVutf8(key_b, blen);
-			a_utf8= b_utf8= true;
-		} else
-#else
-		// After 5.14, can compare utf8 with bytes without converting the buffer
-		a_utf8= SvUTF8(key_a);
-		b_utf8= SvUTF8(key_b);
-#endif		
-		{
-			apos= SvPV(key_a, alen);
-			bpos= SvPV(key_b, blen);
-		}
-		RETVAL= cmp_numsplit(apos, apos+alen, a_utf8, bpos, bpos+blen, b_utf8);
+		RETVAL= cmp_numsplit_sv(key_a, key_b);
 	OUTPUT:
 		RETVAL
 
@@ -3396,6 +3529,7 @@ key(item, newval=NULL)
 		if (newval) {
 			struct TreeRBXS *tree= TreeRBXS_item_get_tree(item);
 			struct TreeRBXS_item stack_item;
+			if (!tree) croak("Can't change the key of a node that was removed from the tree");
 			TreeRBXS_init_tmp_item(&stack_item, tree, newval, &PL_sv_undef);
 			TreeRBXS_item_set_key(&item, &stack_item);
 		}
@@ -3456,6 +3590,8 @@ newer(item, newval=NULL)
 			if (!next)
 				croak("Can't insert relative to a node that isn't recent_tracked");
 			if (!tree) croak("Node was removed from tree");
+			if (!TreeRBXS_is_member(tree, newval))
+				croak("Node does not belong to this tree");
 			TreeRBXS_recent_insert_before(tree, newval, next);
 			next= &newval->recent;
 		}
@@ -3476,6 +3612,8 @@ older(item, newval=NULL)
 			if (!prev)
 				croak("Can't insert relative to a node that isn't recent_tracked");
 			if (!tree) croak("Node was removed from tree");
+			if (!TreeRBXS_is_member(tree, newval))
+				croak("Node does not belong to this tree");
 			TreeRBXS_recent_insert_before(tree, newval, &item->recent);
 			prev= &newval->recent;
 		}
@@ -3895,6 +4033,8 @@ delete(iter)
 	struct TreeRBXS_iter *iter
 	PPCODE:
 		if (iter->item) {
+			if (TREERBXS_IS_LOCKED(iter->tree))
+				croak(TREERBXS_LOCKED_MSG);
 			// up the refcnt temporarily to make sure it doesn't get lost when item gets freed
 			ST(0)= sv_2mortal(SvREFCNT_inc(iter->item->value));
 			// pruning the item automatically moves iterators to next, including this iterator.

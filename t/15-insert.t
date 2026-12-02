@@ -91,4 +91,13 @@ subtest insert_as_node => sub {
 	is( $node1->key, 'aA', 'preserved most recent original key' );
 };
 
+subtest int_extremes => sub {
+	my $max= ~0 >> 1;
+	my $min= -$max - 1;
+	my $tree= Tree::RB::XS->new(compare_fn => 'int');
+	$tree->put($_ => 1) for -5, $max, 0, $min, 5;
+	is( [ $tree->keys ], [ $min, -5, 0, 5, $max ], 'extreme integer keys sort correctly' );
+	$tree->_assert_structure;
+};
+
 done_testing;

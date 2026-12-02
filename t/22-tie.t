@@ -125,4 +125,19 @@ subtest keys_insertion_order => sub {
 	is( [ keys %hash ], [ sort @keys ], 'sort order' );
 };
 
+subtest each_delete_insertion_order => sub {
+	my %hash;
+	my $t= tie %hash, 'Tree::RB::XS', track_recent => 1, keys_in_recent_order => 1;
+	$hash{$_}= $_ for 1..5;
+	# The hash iterator reaches the end of the recent-list after deleting the final key,
+	# and NEXTKEY must then return undef instead of following a NULL item.
+	my $n= 0;
+	while (my ($k)= each %hash) {
+		delete $hash{$k};
+		last if ++$n > 10;
+	}
+	ok( $n <= 5, 'iteration ended' );
+	$t->_assert_structure;
+};
+
 done_testing;
