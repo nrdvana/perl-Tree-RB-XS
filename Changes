@@ -1,4 +1,7 @@
 Version 0.22
+  - delete() now accepts Iterators for either end of the range, as the
+    SYNOPSIS already claimed, meaning the iterator's current node.  An
+    iterator that reached the end is an error, since the range is inclusive.
   - Fix crashes and memory corruption:
     - Stepping an insertion-order iterator past its end, including during
       'each' on a tied hash with keys_in_recent_order, crashed.  Stepping it

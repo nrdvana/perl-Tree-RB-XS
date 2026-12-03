@@ -84,4 +84,57 @@ subtest delete_by_node => sub {
 	$tree->_assert_structure;
 };
 
+subtest delete_by_iterator => sub {
+	my $new= sub { Tree::RB::XS->new(compare_fn => 'int', track_recent => 1, kv => [ map +($_ => $_), 1..9 ]) };
+	my $t= $new->();
+	my $iter= $t->iter;
+	$iter->next(2);  # now on 3
+	is( $t->delete($iter), 1, 'delete($iter)' );
+	is( [ $t->keys ], [ 1,2,4,5,6,7,8,9 ], 'deleted the current node' );
+	is( $iter->key, 4, 'iterator moved to the next node' );
+
+	is( $t->delete($iter, $t->get_node(6)), 3, 'delete($iter, $node)' );
+	is( [ $t->keys ], [ 1,2,7,8,9 ], 'range deleted' );
+	is( $iter->key, 7, 'iterator moved past the range' );
+
+	$t= $new->();
+	my $rev= $t->rev_iter;
+	$rev->next(2);   # now on 7
+	is( $t->delete(4, $rev), 4, 'delete($key, $rev_iter)' );
+	is( [ $t->keys ], [ 1,2,3,8,9 ], 'range deleted' );
+	is( $rev->key, 3, 'reverse iterator moved to the previous node' );
+
+	$t= $new->();
+	my $older= $t->iter_older;   # insertion order, newest first: 9, 8, ...
+	my $newer= $t->iter_newer;   # oldest first: 1, 2, ...
+	$newer->next;                # now on 2
+	is( $t->delete($newer, $older), 8, 'delete($newer_iter, $older_iter) uses key order' );
+	is( [ $t->keys ], [ 1 ], 'range deleted' );
+	$t->_assert_structure;
+
+	$t= $new->();
+	is( $t->delete($t->iter(5), $t->rev_iter(3)), 0, 'reversed range deletes nothing' );
+	is( $t->size, 9, 'size unchanged' );
+};
+
+subtest delete_by_iterator_errors => sub {
+	my $t= Tree::RB::XS->new(compare_fn => 'int', kv => [ map +($_ => $_), 1..9 ]);
+	my $done= $t->iter;
+	$done->next('*');
+	ok( $done->done, 'iterator exhausted' );
+	my $err= qr/Iterator has no current node/;
+	like( dies { $t->delete($done) },                  $err, 'delete($done)' );
+	like( dies { $t->delete($done, 9) },               $err, 'delete($done, $key)' );
+	like( dies { $t->delete(1, $done) },               $err, 'delete($key, $done)' );
+	like( dies { $t->delete(100, $done) },             $err, 'delete($missing_key, $done)' );
+	like( dies { $t->delete($t->min_node, $done) },    $err, 'delete($node, $done)' );
+	is( $t->size, 9, 'nothing deleted' );
+
+	my $other= Tree::RB::XS->new(compare_fn => 'int', kv => [ 1, 1 ]);
+	like( dies { $t->delete($other->iter) },           qr/does not belong to this tree/, 'iterator of another tree' );
+	like( dies { $t->delete(1, $other->iter) },        qr/does not belong to this tree/, 'iterator of another tree as end' );
+	is( $t->size, 9, 'nothing deleted' );
+	is( $other->size, 1, 'other tree unchanged' );
+};
+
 done_testing;

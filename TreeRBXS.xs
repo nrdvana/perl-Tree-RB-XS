@@ -2249,6 +2249,26 @@ int get_integer_version() {
  * Tree Methods
  */
 
+/* For 'delete', if the argument is a Node or Iterator, return its tree item, else NULL
+ * meaning the argument is a key.  The range endpoints are inclusive, so an iterator which
+ * has no current node (because it reached the end) is an error rather than "nothing".
+ */
+static struct TreeRBXS_item* TreeRBXS_delete_arg_item(struct TreeRBXS *tree, SV *arg) {
+	struct TreeRBXS_item *item= TreeRBXS_get_magic_item(arg, 0);
+	if (!item) {
+		struct TreeRBXS_iter *iter= TreeRBXS_get_magic_iter(arg, 0);
+		if (!iter)
+			return NULL;
+		if (!iter->item)
+			croak("Iterator has no current node (it reached the end)");
+		item= iter->item;
+	}
+	if (!TreeRBXS_is_member(tree, item))
+		croak("Node does not belong to this tree");
+	return item;
+}
+
+
 MODULE = Tree::RB::XS              PACKAGE = Tree::RB::XS
 
 void
@@ -2999,17 +3019,19 @@ delete(tree, key1, key2= NULL)
 	SV *key1
 	SV *key2
 	INIT:
-		struct TreeRBXS_item stack_item, *item;
+		struct TreeRBXS_item stack_item, *item, *item2= NULL;
 		rbtree_node_t *first, *last, *node;
 		size_t count, i;
 	CODE:
 		if (!TreeRBXS_key_ok(&key1))
 			croak("Can't use undef as a key");
+		/* Check both arguments before deleting anything */
+		item= TreeRBXS_delete_arg_item(tree, key1);
+		if (key2)
+			item2= TreeRBXS_delete_arg_item(tree, key2);
 		RETVAL= 0;
 		first= last= NULL;
-		if ((item= TreeRBXS_get_magic_item(key1, 0))) {
-			if (!TreeRBXS_is_member(tree, item))
-				croak("Node does not belong to this tree");
+		if (item) {
 			first= &item->rbnode;
 			last= key2? NULL : first;
 		}
@@ -3039,10 +3061,8 @@ delete(tree, key1, key2= NULL)
 		// If a range is given, and the first part of the range found a node,
 		// look for the end of the range.
 		if (key2 && first) {
-			if ((item= TreeRBXS_get_magic_item(key2, 0))) {
-				if (!TreeRBXS_is_member(tree, item))
-					croak("Node does not belong to this tree");
-				last= &item->rbnode;
+			if (item2) {
+				last= &item2->rbnode;
 			}
 			else {
 				TreeRBXS_init_tmp_item(&stack_item, tree, key2, &PL_sv_undef);
