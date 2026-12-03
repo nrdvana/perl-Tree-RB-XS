@@ -262,4 +262,43 @@ subtest recent_attr_requires_integers => sub {
    ok( !eval { Tree::RB::XS->new(kv => \@kv, hashiter => '-'); 1 }, "hashiter => '-' dies" );
 };
 
+subtest recent_attr_with_limit => sub {
+   # 'recent' lists nodes by index, oldest first.  recent_limit applies after the whole
+   # list is restored, as if the nodes were inserted in that order with the limit set.
+   my @kv= map +($_ => $_), qw( a b c d e );
+   my $keys=   sub { join ',', $_[0]->keys };
+   my $recent= sub { join ',', map $_->key, $_[0]->iter_newer->next('*') };
+   for (
+      [ [0,1,2,3,4], 3, 'c,d,e',     'c,d,e' ],
+      [ [0,1,2],     1, 'c,d,e',     'c'     ],
+      [ [4,3,2,1,0], 3, 'a,b,c',     'c,b,a' ],
+      [ [3,2,1],     2, 'a,b,c,e',   'c,b'   ],
+      [ [0,1],       5, 'a,b,c,d,e', 'a,b'   ],
+   ) {
+      my ($recent_idx, $limit, $want_keys, $want_recent)= @$_;
+      my $t= Tree::RB::XS->new(kv => \@kv, recent => $recent_idx, recent_limit => $limit);
+      is( $t->$keys,   $want_keys,   "recent=[@$recent_idx] limit=$limit: keys" );
+      is( $t->$recent, $want_recent, "recent=[@$recent_idx] limit=$limit: recent list" );
+      $t->_assert_structure;
+   }
+   # hashiter refers to the original indexes too
+   my $t= Tree::RB::XS->new(kv => \@kv, recent => [0,1], recent_limit => 1, hashiter => 4);
+   is( $t->$keys, 'b,c,d,e', 'hashiter: keys' );
+   # (NEXTKEY continues from the restored hashiter position, as it would after a thaw)
+   $t= Tree::RB::XS->new(kv => \@kv, recent => [0,1], recent_limit => 1, hashiter => 3);
+   is( $t->NEXTKEY(undef), 'e', 'hashiter still on the same node' );
+   # When the hashiter node is removed, it moves to the following node, and NEXTKEY returns that
+   $t= Tree::RB::XS->new(kv => \@kv, recent => [0,1], recent_limit => 1, hashiter => 0);
+   is( $t->NEXTKEY(undef), 'b', 'hashiter moved past the removed node' );
+};
+
+subtest kv_with_limit => sub {
+   my @kv= map +($_ => $_), qw( a b c d e );
+   my $t= Tree::RB::XS->new(kv => \@kv, track_recent => 1, recent_limit => 2);
+   is( [ $t->keys ], [ 'd', 'e' ], 'newest 2 of kv kept' );
+   $t= Tree::RB::XS->new(kv => \@kv, track_recent => 1, recent_limit => 0);
+   is( [ $t->keys ], [ qw( a b c d e ) ], 'limit 0: nodes kept' );
+   is( $t->recent_count, 0, 'limit 0: nodes not tracked' );
+};
+
 done_testing;

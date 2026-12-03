@@ -138,4 +138,11 @@ subtest rekey_float_nonfinite_offset => sub {
 	$tree->_assert_structure;
 };
 
+subtest rekey_requires_offset => sub {
+	my $tree= Tree::RB::XS->new(compare_fn => 'int', kv => [ 1,1, 2,2 ]);
+	like( err { $tree->rekey(min => 1) }, qr/offset not specified/, 'range with nodes' );
+	like( err { $tree->rekey(min => 5) }, qr/offset not specified/, 'range without nodes' );
+	like( err { Tree::RB::XS->new(compare_fn => 'int')->rekey() }, qr/offset not specified/, 'empty tree' );
+};
+
 done_testing;

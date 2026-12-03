@@ -374,7 +374,8 @@ struct TreeRBXS_iter {
 	SV *owner;
 	struct TreeRBXS_iter *next_iter;
 	struct TreeRBXS_item *item;
-	int reverse: 1, recent: 1;
+	unsigned int reverse: 1, recent: 1,
+		auto_advanced: 1;  /* moved to the next item because its item was deleted. See NEXTKEY */
 };
 
 static void TreeRBXS_iter_rewind(struct TreeRBXS_iter *iter);
@@ -682,6 +683,10 @@ void TreeRBXS_item_set_key(struct TreeRBXS_item **item_p, struct TreeRBXS_item *
 			else
 				rbtree_node_insert_before(search[1], &item->rbnode);
 		}
+		/* The new key might equal a neighbor's key, so lookups and put() can no longer
+		 * assume keys are unique.  (setting this when it isn't needed only costs speed) */
+		if (tree->allow_duplicates)
+			tree->allowed_duplicates= true;
 		/* alter key */
 		switch (item->key_type) {
 		case KEY_TYPE_ANY:
@@ -964,6 +969,8 @@ static void TreeRBXS_iter_rewind(struct TreeRBXS_iter *iter) {
 /* Point an iterator at a new item, or NULL.
  */
 static void TreeRBXS_iter_set_item(struct TreeRBXS_iter *iter, struct TreeRBXS_item *item) {
+	/* deliberately positioned, so it was not automatically advanced */
+	iter->auto_advanced= 0;
 	if (iter->item == item)
 		return;
 
@@ -1070,6 +1077,9 @@ static void TreeRBXS_item_advance_all_iters(struct TreeRBXS_item* item, int flag
 	// Dissolve a linked list to move the iters to the previous or next item's linked list
 	for (iter= item->iter, item->iter= NULL; iter; iter= next) {
 		next= iter->next_iter;
+		/* Record that this iterator moved without being asked, unless it stays here */
+		if (iter->recent || !(flags & ONLY_ADVANCE_RECENT))
+			iter->auto_advanced= 1;
 		if (iter->recent) { // iterating insertion order?
 			if (iter->reverse) { // newest to oldest?
 				if (!prev_recent) {
@@ -1318,15 +1328,13 @@ TreeRBXS_insert_item(struct TreeRBXS *tree, struct TreeRBXS_item *stack_item, bo
 		if (cmp == 0) {
 			++tree->prev_inserted_trend;
 			if (overwrite) {
-				if (tree->prev_inserted_dup) {
-					/* the 'hint' provided needs to be the parent-most node of the duplicates */
-					while (hint->parent != &tree->root_sentinel
-						&& tree->compare(tree, stack_item, GET_TreeRBXS_item_FROM_rbnode(hint->parent)) == 0)
-						hint= hint->parent;
-					goto overwrite_multi;
-				}
-				else
-					goto overwrite_single;
+				/* If the tree might contain duplicates, all of them need to be found, but
+				 * they aren't necessarily in the subtree under 'hint' (nor under its
+				 * parent-most ancestor with an equal key).  The search from the root
+				 * finds the top-most matching node, which has all the others under it. */
+				if (tree->allowed_duplicates)
+					goto search_from_root;
+				goto overwrite_single;
 			} else if (tree->allow_duplicates)
 				goto insert_new_duplicate;
 			else
@@ -1350,6 +1358,7 @@ TreeRBXS_insert_item(struct TreeRBXS *tree, struct TreeRBXS_item *stack_item, bo
 		}
 		--tree->prev_inserted_trend;
 	}
+	search_from_root:
 	hint= rbtree_find_nearest(
 		&tree->root_sentinel,
 		stack_item, // The item *is* the key that gets passed to the compare function
@@ -1360,7 +1369,6 @@ TreeRBXS_insert_item(struct TreeRBXS *tree, struct TreeRBXS_item *stack_item, bo
 		if (overwrite) {
 			// In case of multiple matches, find all
 			if (tree->allowed_duplicates) {
-				overwrite_multi:
 				if (!rbtree_find_all(
 					hint, stack_item,
 					(int(*)(void*,void*,void*)) tree->compare,
@@ -2015,6 +2023,9 @@ IV init_tree_from_attr_list(
 	int key_type;
 	IV nodecount= 0;
 	struct TreeRBXS_item *item, stack_item;
+	/* applied last, so that it can't remove nodes while 'recent' and 'hashiter' are
+	 * being matched to them by index */
+	IV recent_limit= tree->recent_limit;
 	rbtree_node_t *node;
 
 	/* Begin iterating arguments, and store the SVs we know in variables, and put the
@@ -2046,7 +2057,7 @@ IV init_tree_from_attr_list(
 			else goto keep_unknown;
 		case 12: if (strcmp("track_recent", attrname) == 0) { tree->track_recent= val && SvTRUE(val); break; }
 			else if (strcmp("recent_limit", attrname) == 0) {
-				tree->recent_limit= val && SvOK(val) && SvIV(val) >= 0? SvIV(val) : -1;
+				recent_limit= val && SvOK(val) && SvIV(val) >= 0? SvIV(val) : -1;
 				break;
 			}
 			else goto keep_unknown;
@@ -2067,6 +2078,9 @@ IV init_tree_from_attr_list(
 			out_i += 2;
 		}
 	}
+	/* A limit of 0 never removes nodes (they just aren't tracked), so it can take effect now */
+	if (recent_limit == 0)
+		tree->recent_limit= 0;
 
 	// parse key type and compare_fn
 	if (key_type_sv) {
@@ -2097,8 +2111,9 @@ IV init_tree_from_attr_list(
 	case CMP_SUB:
 		if (!compare_fn_sv || !SvROK(compare_fn_sv) || SvTYPE(SvRV(compare_fn_sv)) != SVt_PVCV)
 			croak("Can't set compare_fn to CMP_SUB without supplying a coderef");
-		tree->compare_callback= compare_fn_sv;
-		SvREFCNT_inc(tree->compare_callback);
+		/* Copy it, because compare_fn_sv may be the caller's variable, which they could
+		 * reassign later. */
+		tree->compare_callback= newSVsv(compare_fn_sv);
 		if (key_type != KEY_TYPE_CLAIM) tree->key_type= KEY_TYPE_ANY;
 		tree->compare= TreeRBXS_cmp_perl_cb;
 		break;
@@ -2214,6 +2229,11 @@ IV init_tree_from_attr_list(
 		TreeRBXS_iter_set_item(iter, item);
 	}
 
+	/* Keeps the newest nodes, as if they had been inserted in that order with the limit set.
+	 * If this removes the hashiter node, the iterator moves to the next one. */
+	tree->recent_limit= recent_limit;
+	TreeRBXS_truncate_recent(tree, recent_limit, NULL);
+
 	/* return number of attribute (k,v) remaining in the supplied list */
 	return out_i;
 }
@@ -2313,7 +2333,8 @@ new(obj_or_pkg, ...)
 			for (i= 0; i < n_unknown; i++)
 				ST(i+1)= attr_list[i];
 		}
-		i= ix == 0? 1 : n_unknown;
+		/* the object, plus the unknown attribute names and values if called as _init_tree */
+		i= ix == 0? 1 : 1 + n_unknown;
 		XSRETURN(i);
 
 void
@@ -2338,11 +2359,42 @@ STORABLE_freeze(tree, cloning)
 		HV *treehv= (HV*) tree->owner;
 		HE *pos;
 	PPCODE:
-		/* dump out the contents of the hashref, which is empty unless set by subclass */
-		hv_iterinit(treehv);
-		while ((pos= hv_iternext(treehv))) {
-			av_push(attrs, SvREFCNT_inc(hv_iterkeysv(pos)));
-			av_push(attrs, newSVsv(hv_iterval(treehv, pos)));
+		/* dump out the contents of the hashref, which is empty unless set by subclass. */
+		if (SvRMAGICAL(treehv) && mg_find((SV*) treehv, PERL_MAGIC_tied)) {
+			/* A tied hash keeps its iteration state in the tied object, so it can't be saved */
+			hv_iterinit(treehv);
+			while ((pos= hv_iternext(treehv))) {
+				av_push(attrs, SvREFCNT_inc(hv_iterkeysv(pos)));
+				av_push(attrs, newSVsv(hv_iterval(treehv, pos)));
+			}
+		}
+		else {
+			/* Save and restore the iterator, so that an each() loop the caller has running on
+			 * the object isn't reset.  If the caller deleted the key that each() last returned,
+			 * perl keeps that entry until the iterator moves (HvLAZYDEL) and hv_iterinit would
+			 * free it, leaving the saved iterator pointing to freed memory, so hide the flag
+			 * during this loop.  (Storable 3.32 crashes in this case on plain hashes) */
+			I32 riter= HvRITER_get(treehv);
+			HE *eiter= HvEITER_get(treehv);
+			bool lazydel= HvLAZYDEL(treehv)? true : false;
+			SSize_t j;
+			HvLAZYDEL_off(treehv);
+			hv_iterinit(treehv);
+			/* No perl code can run in this loop, as long as the hash isn't tied */
+			while ((pos= hv_iternext(treehv))) {
+				av_push(attrs, SvREFCNT_inc(hv_iterkeysv(pos)));
+				av_push(attrs, SvREFCNT_inc(HeVAL(pos)));
+			}
+			HvRITER_set(treehv, riter);
+			HvEITER_set(treehv, eiter);
+			if (lazydel)
+				HvLAZYDEL_on(treehv);
+			/* Copy the values only now, since get-magic on a value could modify the hash */
+			for (j= 1; j <= av_len(attrs); j += 2) {
+				SV **el= av_fetch(attrs, j, 0), *orig= *el;
+				*el= newSVsv(orig);
+				SvREFCNT_dec(orig);
+			}
 		}
 		if (tree->recent_limit >= 0) {
 			av_push(attrs, newSVpvs("recent_limit"));
@@ -2587,7 +2639,7 @@ compare_fn(tree)
 	INIT:
 		int id= tree->compare_fn_id;
 	PPCODE:
-		ST(0)= id == CMP_SUB? tree->compare_callback
+		ST(0)= id == CMP_SUB? sv_2mortal(newSVsv(tree->compare_callback)) /* not the internal SV */
 			: sv_2mortal(new_enum_dualvar(aTHX_ id, newSVpv(get_cmp_name(id), 0)));
 		XSRETURN(1);
 
@@ -3055,6 +3107,10 @@ rekey(tree, ...)
 			}
 			croak("Unknown option '%s'", opt_name);
 		}
+		/* Check this before any early exit, so a missing offset is always reported.
+		 * (In the future, other modes of altering keys could be available) */
+		if (!offset_sv)
+			croak("offset not specified");
 		/* Nothing to do for an empty tree */
 		if (!TreeRBXS_get_count(tree))
 			goto done;
@@ -3102,8 +3158,8 @@ rekey(tree, ...)
 			goto done;
 		if (offset_sv) {
 			int intmode= 0, positive= 0;
-			IV offset_iv;
-			NV offset_nv;
+			IV offset_iv= 0;
+			NV offset_nv= 0;
 			struct TreeRBXS_item *first_item= GET_TreeRBXS_item_FROM_rbnode(rbtree_node_left_leaf(TreeRBXS_get_root(tree)));
 			struct TreeRBXS_item *last_item=  GET_TreeRBXS_item_FROM_rbnode(rbtree_node_right_leaf(TreeRBXS_get_root(tree)));
 			struct TreeRBXS_item *edge_item;
@@ -3204,6 +3260,8 @@ rekey(tree, ...)
 					if (found_identical) {
 						/* insert-before leftmost, or insert-after rightmost */
 						node_insert[1-positive](search[1-positive], &edge_item->rbnode);
+						if (tree->allow_duplicates)
+							tree->allowed_duplicates= true;
 						/* remove conflicting nodes, if not permitted */
 						if (!tree->allow_duplicates) {
 							rbtree_node_t *node= search[0];
@@ -3451,6 +3509,7 @@ FIRSTKEY(tree)
 			iter->recent= tree->keys_in_recent_order;
 			TreeRBXS_iter_rewind(iter);
 		}
+		iter->auto_advanced= 0; // this call returns the current item without advancing
 		RETVAL= TreeRBXS_item_wrap_key(iter->item); // handles null by returning undef
 	OUTPUT:
 		RETVAL
@@ -3462,8 +3521,14 @@ NEXTKEY(tree, lastkey)
 	INIT:
 		struct TreeRBXS_iter *iter= TreeRBXS_get_hashiter(tree);
 	CODE:
-		if (tree->hashiterset)
+		if (tree->hashiterset) {
 			tree->hashiterset= false; // iter has 'hseek' applied, don't change it
+			iter->auto_advanced= 0;
+		}
+		else if (iter->auto_advanced)
+			// The key returned last time was deleted (the usual "delete $h{$k} while each")
+			// which already moved the iterator to the following key.
+			iter->auto_advanced= 0;
 		else
 			TreeRBXS_iter_advance(iter, 1);
 		RETVAL= TreeRBXS_item_wrap_key(iter->item);
@@ -3820,7 +3885,7 @@ STORABLE_thaw(item_sv, cloning, idx, refs)
 			if (item->owner) {
 				if (item->owner != SvRV(item_sv))
 					croak("BUG: Storable deserialized tree node multiple times");
-				return;
+				XSRETURN(0);
 			}
 			else {
 				item->owner= SvRV(item_sv);
@@ -3866,7 +3931,7 @@ _init(iter_sv, target, direction= 1)
 		// target can be a tree, a node, or another iterator
 		if ((iter2= TreeRBXS_get_magic_iter(target, 0))) {
 			// use this direction unless overridden
-			if (items < 2) {
+			if (items < 3) { /* (iter_sv, target) with no direction */
 				iter->reverse= iter2->reverse;
 				iter->recent=  iter2->recent;
 			}

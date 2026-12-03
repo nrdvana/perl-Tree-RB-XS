@@ -195,4 +195,32 @@ subtest callback_during_construction => sub {
 	is( $tree->get('k7'), 'v7', 'value intact' );
 };
 
+subtest compare_fn_is_copied => sub {
+	my $fwd= sub { $_[0] <=> $_[1] };
+	my $cmp= $fwd;
+	my $tree= Tree::RB::XS->new(compare_fn => $cmp);
+	$cmp= sub { $_[1] <=> $_[0] };
+	$tree->put($_ => 1) for 3, 1, 2;
+	is( [ $tree->keys ], [ 1, 2, 3 ], 'reassigning the variable does not change the tree' );
+	my %attrs= (compare_fn => $fwd);
+	$tree= Tree::RB::XS->new(\%attrs);
+	$attrs{compare_fn}= $cmp;
+	$tree->put($_ => 1) for 3, 1, 2;
+	is( [ $tree->keys ], [ 1, 2, 3 ], 'modifying the attribute hash does not change the tree' );
+	is( $tree->compare_fn, $fwd, 'compare_fn returns the original coderef' );
+	$_= $cmp for $tree->compare_fn;
+	$tree->put(0 => 1);
+	is( [ $tree->keys ], [ 0, 1, 2, 3 ], 'modifying the return value does not change the tree' );
+};
+
+subtest init_tree_returns_unknown_attrs => sub {
+	my @ret= Tree::RB::XS->_init_tree(compare_fn => 'int', foo => 1, bar => 2);
+	is( scalar @ret, 5, 'object plus two name/value pairs' );
+	isa_ok( $ret[0], 'Tree::RB::XS' );
+	is( { @ret[1..4] }, { foo => 1, bar => 2 }, 'unknown attributes' );
+	@ret= Tree::RB::XS->_init_tree(compare_fn => 'int');
+	is( scalar @ret, 1, 'only the object when all attributes are known' );
+	isa_ok( $ret[0], 'Tree::RB::XS' );
+};
+
 done_testing;

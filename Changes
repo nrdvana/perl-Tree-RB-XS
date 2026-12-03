@@ -44,6 +44,25 @@ Version 0.22
   - The 'recent' and 'hashiter' constructor attributes now reject "-", "+",
     and numbers out of integer range, instead of treating them as 0 or
     undefined behavior.
+  - Fix 'put' on a tree with duplicate keys, which sometimes left some of
+    the duplicates in place.  Also, duplicates created by changing Node->key
+    or by 'rekey' were not always found by exists, get_all, or put.
+  - The tree now keeps a copy of the compare_fn coderef, so reassigning the
+    variable that was passed to the constructor no longer changes it.
+  - Iterator->clone now keeps the direction of the original iterator.
+    Previously the clone always iterated forward.
+  - Deleting the current key during 'each' on a tied hash no longer skips the
+    following key.
+  - The 'recent' constructor attribute combined with a smaller recent_limit
+    died with "BUG: access node[idx]" or tracked and removed the wrong nodes.
+    The limit is now applied after the recent list is restored, keeping the
+    newest nodes.
+  - Storable freeze of a tree no longer resets an 'each' loop in progress on
+    the tree object's hash.
+  - rekey without 'offset' now always dies, instead of only when the min/max
+    range contained nodes.
+  - Fix _init_tree, which returned one less value than intended.
+  - Fix Node::STORABLE_thaw returning its arguments in a rare case.
   - Fix delete($key) of a key not in the tree, which deleted the nodes on
     either side of where that key would be.
   - Fix tied scalars as keys, which were reported as undef until read once.

@@ -136,8 +136,45 @@ subtest each_delete_insertion_order => sub {
 		delete $hash{$k};
 		last if ++$n > 10;
 	}
-	ok( $n <= 5, 'iteration ended' );
+	is( $n, 5, 'iteration visited every key and ended' );
 	$t->_assert_structure;
+};
+
+subtest each_delete_all => sub {
+	for my $recent_order (0, 1) {
+		my %hash;
+		my $t= tie %hash, 'Tree::RB::XS', track_recent => 1, keys_in_recent_order => $recent_order;
+		my @keys= qw( d b e a c );
+		$hash{$_}= 1 for @keys;
+		my @seen;
+		while (my ($k)= each %hash) {
+			push @seen, $k;
+			delete $hash{$k};
+		}
+		is( \@seen, $recent_order? \@keys : [ sort @keys ], "every key seen once (recent_order=$recent_order)" );
+		is( scalar(keys %hash), 0, 'all deleted' );
+		$t->_assert_structure;
+	}
+};
+
+subtest each_delete_some => sub {
+	my %hash;
+	tie %hash, 'Tree::RB::XS', compare_fn => 'int';
+	$hash{$_}= 1 for 1..10;
+	my @seen;
+	while (my ($k)= each %hash) {
+		push @seen, $k;
+		delete $hash{$k} if $k % 2;
+	}
+	is( \@seen, [ 1..10 ], 'every key seen once' );
+	is( [ keys %hash ], [ 2, 4, 6, 8, 10 ], 'odd keys deleted' );
+	# Deleting the key 'each' returned, then restarting iteration, starts from the beginning
+	my ($first)= each %hash;
+	delete $hash{$first};
+	is( [ keys %hash ], [ 4, 6, 8, 10 ], 'keys restarts' );
+	my @after;
+	while (my ($k)= each %hash) { push @after, $k }
+	is( \@after, [ 4, 6, 8, 10 ], 'each after keys' );
 };
 
 done_testing;
